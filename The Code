@@ -1,0 +1,413 @@
+import cv2
+import mediapipe as mp
+import math
+import numpy as np
+from PIL import Image, ImageFont, ImageDraw
+
+# ==========================================
+# 1. CONFIGURATION & INITIALIZATION
+# ==========================================
+
+# Font settings for the Heads Up Display (HUD)
+# Ensure this font file is in your directory, or it will fall back to a default font
+FONT_PATH = "Roboto-Medium.ttf"
+FONT_SIZE = 14
+
+# Initialize MediaPipe Face Mesh
+# We use refine_landmarks=True to get more accurate mapping around the lips and eyes
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
+
+# Initialize the webcam
+cap = cv2.VideoCapture(0)
+
+# Setup a full-screen OpenCV window
+window_name = 'Ultimate Face Shape Scanner'
+cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
+
+# ==========================================
+# 2. GLOBAL VARIABLES & CONSTANTS
+# ==========================================
+
+# State machine for the scanning process:
+# 0: Idle, 1: Scan Right Jaw, 2: Scan Left Jaw, 3: Complete
+calibration_state = 0
+max_left_jaw_dist = 0.0
+max_right_jaw_dist = 0.0
+progress_bar = 0
+final_metrics = {}
+
+# MediaPipe landmark indices that map the outline of the lower jaw
+JAW_LANDMARKS = [
+    234, 93, 132, 58, 172, 136, 150, 149, 176, 148,  # Left Side (Ear to Chin)
+    152,                                             # Center Chin Tip
+    377, 400, 378, 379, 365, 397, 288, 361, 323, 454 # Right Side (Chin to Ear)
+]
+
+# ==========================================
+# 3. MATH & SPATIAL HELPERS
+# ==========================================
+
+def get_face_rotation(landmarks):
+    """
+    Determines if the user is looking left, right, or center
+    by comparing the distance from the nose to each ear.
+    """
+    nose = landmarks[1]
+    left_ear = landmarks[234]
+    right_ear = landmarks[454]
+
+    total_w = right_ear.x - left_ear.x
+    if total_w == 0: return 'center'
+
+    # Calculate where the nose is relative to the total width
+    nose_dist = nose.x - left_ear.x
+    ratio = nose_dist / total_w
+
+    if ratio < 0.35: return 'looking_left'
+    if ratio > 0.65: return 'looking_right'
+    return 'center'
+
+def calculate_angle(p1, p2, p3):
+    """
+    Calculates the internal angle at point p2 in degrees using the Law of Cosines.
+    """
+    a = math.dist(p2, p3)
+    b = math.dist(p1, p2)
+    c = math.dist(p1, p3)
+    if a == 0 or b == 0: return 0.0
+
+    # Ensure the value stays within the valid range for acos (-1.0 to 1.0)
+    val = (a**2 + b**2 - c**2) / (2 * a * b)
+    val = max(-1.0, min(1.0, val))
+    return math.degrees(math.acos(val))
+
+# ==========================================
+# 4. FACE SHAPE CLASSIFICATION
+# ==========================================
+
+def analyze_jaw_type(jaw_coords, cheek_width):
+    """
+    Analyzes the angles and width of the jaw to determine its shape.
+    """
+    if len(jaw_coords) != 21 or cheek_width == 0:
+        return "Unknown"
+
+    jaw_width = math.dist(jaw_coords[2], jaw_coords[18])
+
+    # Calculate the angle at the very bottom of the chin
+    chin_angle = calculate_angle(jaw_coords[5], jaw_coords[10], jaw_coords[15])
+
+    # Calculate angles at the corners of the jaw
+    left_corner_angle = calculate_angle(jaw_coords[0], jaw_coords[2], jaw_coords[6])
+    right_corner_angle = calculate_angle(jaw_coords[20], jaw_coords[18], jaw_coords[14])
+    avg_corner_angle = (left_corner_angle + right_corner_angle) / 2
+
+    # Classification logic based on angles and width ratios
+    if chin_angle < 125 and (jaw_width / cheek_width) < 0.88:
+        #print("V- Shape")
+        return "V-SHAPE"
+    elif (jaw_width / cheek_width) > 0.86 and avg_corner_angle < 145:
+        #print("SQUARE")
+        return "SQUARE"
+    else:
+        #print("ROUND")
+        return "ROUND"
+
+def determine_face_shape(metrics, jaw_type):
+    """
+    Uses overall facial proportions to determine the primary face shape.
+    """
+    if not metrics or metrics.get('Face Height', 0) == 0:
+        return "Calibrating..."
+
+    L = metrics['Face Height']
+    F = metrics['Forehead Width']
+    C = metrics['Cheekbones']
+    J = metrics['Jaw Width']
+
+    face_ratio = L / C
+    shape = "Unknown"
+
+    x = analyze_jaw_type(jaw_coords, cheek_width);
+    if face_ratio >1.2 and
+    # Compare proportions to standard face shape definitions
+''''    if face_ratio > 1.55:
+        if J >= C * 0.85: shape = "RECTANGLE"
+        else: shape = "OBLONG"
+    elif face_ratio <= 1.35 and J >= F * 0.9 and J >= C * 0.85:
+        shape = "SQUARE"
+    elif face_ratio <= 1.35:
+        shape = "ROUND"
+    elif C > F * 1.1 and C > J * 1.1:
+        shape = "DIAMOND"
+    elif J > F * 1.05:
+        shape = "TRIANGLE"
+    elif F > J * 1.2:
+        shape = "HEART"
+    else:
+        shape = "OVAL"'''
+
+    return shape
+
+# ==========================================
+# 5. USER INTERFACE (HUD) RENDERING
+# ==========================================
+
+def draw_hud(image, measurements, state, instruction_text, progress, face_shape, jaw_type):
+    """
+    Overlays text, progress bars, and metrics panels onto the camera feed.
+    """
+    # Convert OpenCV image (BGR) to PIL image (RGB) for better drawing capabilities
+    image_pil = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(image_pil, 'RGBA')
+    w, h = image_pil.size
+    center_x = w // 2
+
+    # Load custom fonts, fallback to default if missing
+    try:
+        font = ImageFont.truetype(FONT_PATH, FONT_SIZE)
+        header_font = ImageFont.truetype(FONT_PATH, FONT_SIZE + 2)
+        instr_font = ImageFont.truetype(FONT_PATH, 24)
+        shape_font = ImageFont.truetype(FONT_PATH, 40)
+        jaw_font = ImageFont.truetype(FONT_PATH, 20)
+    except IOError:
+        font = ImageFont.load_default()
+        header_font = font; instr_font = font; shape_font = font; jaw_font = font
+
+    sidebar_width, sidebar_height, margin = 260, 560, 30
+
+    # Draw semi-transparent background for the sidebar
+    overlay = Image.new('RGBA', image_pil.size, (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay)
+    overlay_draw.rounded_rectangle(
+        [(margin, margin), (margin + sidebar_width, margin + sidebar_height)],
+        radius=12, fill=(8, 12, 18, 220), outline=(80, 80, 80, 100), width=1
+    )
+
+    x_text = margin + 20
+    y_text = margin + 20
+    draw.text((x_text, y_text), "FACE METRICS", font=header_font, fill=(255, 255, 255, 240))
+    y_text += 45
+
+    # Print all the facial measurements in the sidebar
+    for label, value, color_bgr in measurements:
+        color_rgb = (color_bgr[2], color_bgr[1], color_bgr[0]) # Convert BGR to RGB
+        draw.text((x_text, y_text), label, font=font, fill=(200, 200, 200, 255))
+
+        val_str = value if isinstance(value, str) else f"{int(value)} px"
+        try: val_w = draw.textlength(val_str, font=font)
+        except: val_w = font.getsize(val_str)[0] # Fallback for older PIL versions
+
+        draw.text((margin + sidebar_width - 20 - val_w, y_text), val_str, font=font, fill=color_rgb)
+        y_text += 32
+
+    # Draw Shape Analysis Section
+    y_text += 15
+    draw.line([(margin+15, y_text), (margin+sidebar_width-15, y_text)], fill=(60,60,60,150), width=1)
+    y_text += 20
+    draw.text((x_text, y_text), "YOUR SHAPE:", font=header_font, fill=(200, 200, 200, 255))
+    y_text += 35
+
+    # Dynamic color for face shape text
+    if face_shape == "SQUARE": sc = (0, 150, 255, 255)
+    elif face_shape == "ROUND": sc = (255, 100, 0, 255)
+    elif face_shape == "OVAL": sc = (0, 255, 100, 255)
+    elif face_shape == "DIAMOND": sc = (0, 255, 255, 255)
+    else: sc = (200, 200, 200, 255)
+    if face_shape == "Calibrating...": sc = (100, 100, 100, 255)
+
+    try: sw = draw.textlength(face_shape, font=shape_font)
+    except: sw = shape_font.getsize(face_shape)[0]
+    draw.text((margin + (sidebar_width - sw) // 2, y_text), face_shape, font=shape_font, fill=sc)
+
+    y_text += 50
+    jaw_display_text = f"Jaw: {jaw_type}"
+    try: jw = draw.textlength(jaw_display_text, font=jaw_font)
+    except: jw = jaw_font.getsize(jaw_display_text)[0]
+    draw.text((margin + (sidebar_width - jw) // 2, y_text), jaw_display_text, font=jaw_font, fill=(180, 180, 255, 255))
+
+    # Draw Top Instruction Banner
+    if state == 3: theme_color, bg_tint = (0, 255, 100, 255), (0, 40, 10, 230)
+    elif state == 0: theme_color, bg_tint = (220, 220, 220, 255), (30, 30, 40, 230)
+    else: theme_color, bg_tint = (255, 160, 0, 255), (40, 20, 0, 230)
+
+    banner_w, banner_h, banner_y = 650, 70, margin
+    overlay_draw.rounded_rectangle(
+        [(center_x - banner_w//2, banner_y), (center_x + banner_w//2, banner_y + banner_h)],
+        radius=10, fill=bg_tint, outline=theme_color, width=1
+    )
+
+    # Merge transparent overlay
+    image_pil = Image.alpha_composite(image_pil.convert('RGBA'), overlay)
+    draw = ImageDraw.Draw(image_pil)
+
+    try: tw = draw.textlength(instruction_text, font=instr_font)
+    except: tw = instr_font.getsize(instruction_text)[0]
+    draw.text((center_x - tw//2, banner_y + (banner_h - 24) // 2 - 3), instruction_text, font=instr_font, fill=theme_color)
+
+    # Draw Progress Bar if actively scanning
+    if state in [1, 2]:
+        bar_w = banner_w - 30
+        bar_x, bar_y = center_x - bar_w // 2, banner_y + banner_h + 10
+        draw.rectangle([(bar_x, bar_y), (bar_x + bar_w, bar_y + 4)], fill=(40, 40, 40, 150))
+        fill_w = int(bar_w * (progress / 100))
+        draw.rectangle([(bar_x, bar_y), (bar_x + fill_w, bar_y + 4)], fill=theme_color)
+
+    # Convert back to OpenCV format (BGR)
+    return cv2.cvtColor(np.array(image_pil), cv2.COLOR_RGBA2BGR)
+
+# ==========================================
+# 6. MAIN APPLICATION LOOP
+# ==========================================
+
+while cap.isOpened():
+    success, image = cap.read()
+    if not success: continue
+
+    h, w, _ = image.shape
+    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    # Process the frame through MediaPipe
+    results = face_mesh.process(rgb_image)
+
+    # Default instruction text
+    instruction = "Press [SPACE] to Scan"
+    if calibration_state == 3: instruction = "ANALYSIS COMPLETE"
+
+    hud_data = []
+    jaw_type = "Analyzing..."
+
+    if results.multi_face_landmarks:
+        for face_landmarks in results.multi_face_landmarks:
+
+            # Helper function to convert normalized MediaPipe coordinates to pixel coordinates
+            def get_coords(index):
+                pt = face_landmarks.landmark[index]
+                return (int(pt.x * w), int(pt.y * h))
+
+            # Grab key landmark coordinates
+            p_top, p_bot = get_coords(10), get_coords(152) # Forehead to Chin
+            p_nose = get_coords(4) # Nose tip
+            p_f1, p_f2 = get_coords(103), get_coords(332) # Forehead width
+            p_c1, p_c2 = get_coords(116), get_coords(345) # Cheekbone width
+            p_j1, p_j2 = get_coords(132), get_coords(361) # Jaw width
+
+            # Calculate raw pixel distances
+            face_h = math.dist(p_top, p_bot)
+            nose_to_chin = math.dist(p_nose, p_bot)
+            nose_to_forehead = math.dist(p_nose, p_top)
+            fore_w = math.dist(p_f1, p_f2)
+            cheek_w = math.dist(p_c1, p_c2)
+            jaw_w_front = math.dist(p_j1, p_j2)
+
+            # Store in globals for final shape calculation
+            final_metrics['Face Height'] = face_h
+            final_metrics['Forehead Width'] = fore_w
+            final_metrics['Cheekbones'] = cheek_w
+            final_metrics['Jaw Width'] = jaw_w_front
+            final_metrics['Nose to Chin'] = nose_to_chin
+            final_metrics['Nose to Forehead'] = nose_to_forehead
+
+            # Draw visual guidelines on the face
+            cv2.line(image, p_top, p_bot, (0, 255, 0), 2, cv2.LINE_AA)
+            cv2.line(image, p_f1, p_f2, (255, 0, 255), 2, cv2.LINE_AA)
+            cv2.line(image, p_c1, p_c2, (255, 200, 0), 2, cv2.LINE_AA)
+            cv2.line(image, p_nose, p_bot, (255, 255, 0), 2, cv2.LINE_AA) # Nose to Chin
+            cv2.line(image, p_nose, p_top, (0, 255, 255), 2, cv2.LINE_AA) # Nose to Forehead
+
+            # Extract full jawline curve points and draw them
+            jaw_coords = [get_coords(idx) for idx in JAW_LANDMARKS]
+            for i in range(len(jaw_coords) - 1):
+                cv2.line(image, jaw_coords[i], jaw_coords[i+1], (0, 100, 255), 2, cv2.LINE_AA)
+            for pt in jaw_coords:
+                cv2.circle(image, pt, 4, (255, 255, 255), -1)
+                cv2.circle(image, pt, 4, (0, 100, 255), 1)
+
+            # Analyze current jaw shape
+            jaw_type = analyze_jaw_type(jaw_coords, cheek_w)
+
+            # Prepare data for the sidebar HUD
+            hud_data.append(("Face Height", face_h, (0, 255, 0)))
+            hud_data.append(("Forehead W", fore_w, (255, 0, 255)))
+            hud_data.append(("Cheekbones", cheek_w, (255, 200, 0)))
+            hud_data.append(("Jaw Width", jaw_w_front, (0, 100, 255)))
+            hud_data.append(("Nose to Fore", nose_to_forehead, (0, 255, 255)))
+            hud_data.append(("Nose to Chin", nose_to_chin, (255, 255, 0)))
+
+            # --------------------------------------------------
+            # STATE MACHINE CALIBRATION (Turning Head)
+            # --------------------------------------------------
+            pose = get_face_rotation(face_landmarks.landmark)
+            chin = get_coords(152)
+            left_ear_target = get_coords(132)
+            right_ear_target = get_coords(361)
+
+            if calibration_state == 1:
+                instruction = "<< TURN HEAD LEFT (Show Right Ear)"
+                if pose == 'looking_left':
+                    # Find maximum visible distance when turned
+                    dist = math.dist(chin, right_ear_target)
+                    max_right_jaw_dist = max(max_right_jaw_dist, dist)
+                    cv2.line(image, chin, right_ear_target, (0, 255, 255), 3, cv2.LINE_AA)
+                    progress_bar += 2.0
+                if progress_bar >= 100: calibration_state = 2; progress_bar = 0
+
+            elif calibration_state == 2:
+                instruction = "TURN HEAD RIGHT >> (Show Left Ear)"
+                if pose == 'looking_right':
+                    dist = math.dist(chin, left_ear_target)
+                    max_left_jaw_dist = max(max_left_jaw_dist, dist)
+                    cv2.line(image, chin, left_ear_target, (0, 255, 255), 3, cv2.LINE_AA)
+                    progress_bar += 2.0
+                if progress_bar >= 100: calibration_state = 3; progress_bar = 0
+
+            elif calibration_state == 3:
+                # Draw lines connecting the finalized distances
+                cv2.line(image, chin, left_ear_target, (80, 80, 80), 1, cv2.LINE_AA)
+                cv2.line(image, chin, right_ear_target, (80, 80, 80), 1, cv2.LINE_AA)
+
+            total_jawline = max_left_jaw_dist + max_right_jaw_dist
+            final_metrics['Total Jawline'] = total_jawline
+
+            # Finalize HUD updates based on calibration state
+            if calibration_state < 3:
+                l_txt = "Scanning..." if calibration_state == 2 else "---"
+                r_txt = "Scanning..." if calibration_state == 1 else "---"
+                hud_data.append(("Right Jaw", r_txt, (150, 150, 150)))
+                hud_data.append(("Left Jaw", l_txt, (150, 150, 150)))
+                hud_data.append(("Total Jawline", "---", (100, 100, 100)))
+                shape_result = "Calibrating..."
+                jaw_type_result = "Calibrating..."
+            else:
+                hud_data.append(("Right Jaw", max_right_jaw_dist, (0, 255, 255)))
+                hud_data.append(("Left Jaw", max_left_jaw_dist, (0, 255, 255)))
+                hud_data.append(("Total Jawline", total_jawline, (0, 255, 100)))
+                shape_result = determine_face_shape(final_metrics, jaw_type)
+                jaw_type_result = jaw_type
+
+    # Render the HUD on top of the webcam frame
+    final_image = draw_hud(
+        image, hud_data, calibration_state, instruction, progress_bar,
+        shape_result if 'shape_result' in locals() else "Calibrating...",
+        jaw_type_result if 'jaw_type_result' in locals() else "Calibrating..."
+    )
+    cv2.imshow(window_name, final_image)
+
+    # Listen for key presses (q to quit, Space to start scanning)
+    key = cv2.waitKey(5) & 0xFF
+    if key == ord('q'): break
+    if key == ord(' '):
+        calibration_state = 1
+        max_left_jaw_dist = 0
+        max_right_jaw_dist = 0
+        progress_bar = 0
+
+cap.release()
+cv2.destroyAllWindows()
